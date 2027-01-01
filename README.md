@@ -161,6 +161,12 @@ access, and a bare allowed path never implicitly allows its query variants.
 
 ## Persistence and backup
 
+The PostgreSQL store uses pgx v5.14.1, whose supported server versions start at
+PostgreSQL 15. When `sslmode=verify-ca` uses system trust roots rather than an
+explicit server CA, the driver also verifies the server hostname. Configure a
+matching hostname or the appropriate trusted server CA; do not weaken TLS to
+work around a certificate mismatch.
+
 CMS page documents are durable application state. Operators backing this plugin
 with Postgres must include the `pages` table in backup and restore runs,
 including `body_blocks`, `template_id`, `publish_at`, and `unpublish_at`.

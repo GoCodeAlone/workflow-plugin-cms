@@ -532,9 +532,27 @@ func (s *Server) ResolveTenant(ctx context.Context, host string) (TenantInfo, bo
 }
 
 func (s *Server) resolveTenant(ctx context.Context, host string) (TenantInfo, bool) {
-	host = strings.ToLower(strings.Split(host, ":")[0])
-	if s.cfg.TenantResolverStore != nil {
-		if t, ok := s.cfg.TenantResolverStore.Lookup(ctx, host); ok {
+	rawHost := strings.Split(host, ":")[0]
+	host = strings.ToLower(rawHost)
+	resolver := s.cfg.TenantResolverStore
+	// The built-in resolver distinguishes an authoritative miss from a
+	// failed/ambiguous lookup. Never turn an unknown domain result into
+	// authorization through a preview slug.
+	if r, ok := resolver.(tenantAdminResolver); ok {
+		key, valid := store.NormalizeTenantRouteKey(strings.TrimSpace(rawHost))
+		if !valid {
+			return TenantInfo{}, false
+		}
+		host = key
+		t, err := r.lookupDomain(ctx, host)
+		if err == nil {
+			return t, true
+		}
+		if !errors.Is(err, store.ErrDomainNotFound) {
+			return TenantInfo{}, false
+		}
+	} else if resolver != nil {
+		if t, ok := resolver.Lookup(ctx, host); ok {
 			return t, true
 		}
 	}
@@ -543,8 +561,8 @@ func (s *Server) resolveTenant(ctx context.Context, host string) (TenantInfo, bo
 		suffix := "." + base
 		if strings.HasSuffix(host, suffix) {
 			slug := strings.TrimSuffix(host, suffix)
-			if slug != "" && !strings.Contains(slug, ".") && s.cfg.TenantResolverStore != nil {
-				if t, ok := s.cfg.TenantResolverStore.LookupBySlug(ctx, slug); ok {
+			if slug != "" && !strings.Contains(slug, ".") && resolver != nil {
+				if t, ok := resolver.LookupBySlug(ctx, slug); ok {
 					t.Kind = "preview"
 					return t, true
 				}
@@ -562,47 +580,126 @@ type tenantAdminResolver struct {
 	admin store.TenantAdminStore
 }
 
+func tenantInfo(route store.TenantRoute) TenantInfo {
+	return TenantInfo{TenantID: route.TenantID, TenantSlug: route.TenantSlug, SubsiteLabel: route.SubsiteLabel, Kind: route.Kind}
+}
+
 func (r tenantAdminResolver) Lookup(ctx context.Context, host string) (TenantInfo, bool) {
+	t, err := r.lookupDomain(ctx, host)
+	return t, err == nil
+}
+
+func (r tenantAdminResolver) lookupDomain(ctx context.Context, host string) (TenantInfo, error) {
 	if r.admin == nil {
-		return TenantInfo{}, false
+		return TenantInfo{}, store.ErrTenantRouteUnverified
 	}
-	host = strings.ToLower(strings.TrimSpace(strings.Split(host, ":")[0]))
+	host, valid := store.NormalizeTenantRouteKey(strings.TrimSpace(strings.Split(host, ":")[0]))
+	if !valid {
+		return TenantInfo{}, store.ErrTenantRouteUnverified
+	}
+	if routes, ok := r.admin.(store.TenantRouteStore); ok {
+		route, err := routes.LookupTenantDomain(ctx, host)
+		if err != nil {
+			return TenantInfo{}, err
+		}
+		if route.TenantID <= 0 || route.TenantSlug == "" {
+			return TenantInfo{}, store.ErrTenantRouteUnverified
+		}
+		return tenantInfo(route), nil
+	}
+	// Compatibility for existing external admin stores that do not yet
+	// implement the read-side capability. Complete the census before
+	// authorizing any match or declaring authoritative absence.
 	tenants, err := r.admin.ListTenants(ctx)
 	if err != nil {
-		return TenantInfo{}, false
+		return TenantInfo{}, routeCensusFailure(err)
 	}
+	var result TenantInfo
+	found := false
+	seenTenants := map[int64]bool{}
+	seenDomains := map[int64]bool{}
 	for _, tenant := range tenants {
+		if tenant == nil || tenant.ID <= 0 || tenant.Slug == "" || seenTenants[tenant.ID] {
+			return TenantInfo{}, store.ErrTenantRouteUnverified
+		}
+		seenTenants[tenant.ID] = true
 		domains, err := r.admin.ListDomains(ctx, tenant.ID)
 		if err != nil {
-			continue
+			return TenantInfo{}, routeCensusFailure(err)
 		}
 		for _, domain := range domains {
-			if strings.EqualFold(domain.Host, host) {
-				return TenantInfo{
+			if domain == nil || domain.ID <= 0 || domain.TenantID != tenant.ID || seenDomains[domain.ID] {
+				return TenantInfo{}, store.ErrTenantRouteUnverified
+			}
+			seenDomains[domain.ID] = true
+			key, valid := store.NormalizeTenantRouteKey(domain.Host)
+			if valid && key == host {
+				if found {
+					return TenantInfo{}, store.ErrTenantRouteUnverified
+				}
+				result = TenantInfo{
 					TenantID:     tenant.ID,
 					TenantSlug:   tenant.Slug,
 					SubsiteLabel: domain.SubsiteLabel,
 					Kind:         domain.Kind,
-				}, true
+				}
+				found = true
 			}
 		}
 	}
-	return TenantInfo{}, false
+	if !found {
+		return TenantInfo{}, store.ErrDomainNotFound
+	}
+	return result, nil
+}
+
+// A failure to enumerate a tenant's domains is not an authoritative
+// no-match result, regardless of the backend's sentinel error.
+func routeCensusFailure(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return store.ErrTenantRouteUnverified
 }
 
 func (r tenantAdminResolver) LookupBySlug(ctx context.Context, slug string) (TenantInfo, bool) {
 	if r.admin == nil {
 		return TenantInfo{}, false
 	}
-	slug = strings.ToLower(strings.TrimSpace(slug))
+	slug, valid := store.NormalizeTenantRouteKey(strings.TrimSpace(slug))
+	if !valid {
+		return TenantInfo{}, false
+	}
+	if routes, ok := r.admin.(store.TenantRouteStore); ok {
+		route, err := routes.LookupTenantSlug(ctx, slug)
+		if err != nil || route.TenantID <= 0 || route.TenantSlug == "" {
+			return TenantInfo{}, false
+		}
+		return tenantInfo(route), true
+	}
 	tenants, err := r.admin.ListTenants(ctx)
 	if err != nil {
 		return TenantInfo{}, false
 	}
+	var result TenantInfo
+	found := false
+	seenTenants := map[int64]bool{}
 	for _, tenant := range tenants {
-		if strings.EqualFold(tenant.Slug, slug) {
-			return TenantInfo{TenantID: tenant.ID, TenantSlug: tenant.Slug, Kind: "preview"}, true
+		if tenant == nil || tenant.ID <= 0 || tenant.Slug == "" || seenTenants[tenant.ID] {
+			return TenantInfo{}, false
+		}
+		seenTenants[tenant.ID] = true
+		key, valid := store.NormalizeTenantRouteKey(tenant.Slug)
+		if valid && key == slug {
+			if found {
+				return TenantInfo{}, false
+			}
+			result = TenantInfo{TenantID: tenant.ID, TenantSlug: tenant.Slug, Kind: "preview"}
+			found = true
 		}
 	}
-	return TenantInfo{}, false
+	return result, found
 }

@@ -53,12 +53,45 @@ type TenantAdminStore interface {
 	ListDomains(ctx context.Context, tenantID int64) ([]*Domain, error)
 }
 
+// TenantRoute is the authoritative public-routing identity of one domain or slug.
+// It contains no admin credentials or page data.
+type TenantRoute struct {
+	TenantID     int64
+	TenantSlug   string
+	SubsiteLabel string
+	Kind         string
+}
+
+// NormalizeTenantRouteKey canonicalizes a DNS A-label/slug for routing. It
+// does not trim stored values or perform Unicode case folding; the PostgreSQL
+// resolver uses the same ASCII semantics via COLLATE "C".
+func NormalizeTenantRouteKey(key string) (string, bool) {
+	if key == "" {
+		return "", false
+	}
+	for i := range len(key) {
+		if key[i] < 0x21 || key[i] > 0x7e {
+			return "", false
+		}
+	}
+	return strings.ToLower(key), true
+}
+
+// TenantRouteStore is an optional read-side capability separate from admin CRUD.
+// Implementations distinguish authoritative absence (ErrDomainNotFound or
+// ErrTenantNotFound) from an unavailable or ambiguous lookup.
+type TenantRouteStore interface {
+	LookupTenantDomain(ctx context.Context, host string) (TenantRoute, error)
+	LookupTenantSlug(ctx context.Context, slug string) (TenantRoute, error)
+}
+
 // Sentinel errors.
 var (
-	ErrTenantNotFound = errors.New("store: tenant not found")
-	ErrTenantSlugTaken = errors.New("store: tenant slug taken")
-	ErrDomainNotFound  = errors.New("store: domain not found")
-	ErrDomainTaken     = errors.New("store: domain host taken")
+	ErrTenantNotFound        = errors.New("store: tenant not found")
+	ErrTenantSlugTaken       = errors.New("store: tenant slug taken")
+	ErrDomainNotFound        = errors.New("store: domain not found")
+	ErrDomainTaken           = errors.New("store: domain host taken")
+	ErrTenantRouteUnverified = errors.New("store: tenant route is unverified or ambiguous")
 )
 
 // MemoryTenantAdminStore is the in-memory implementation used for tests
@@ -205,4 +238,71 @@ func (s *MemoryTenantAdminStore) ListDomains(_ context.Context, tenantID int64) 
 		}
 	}
 	return out, nil
+}
+
+// LookupTenantDomain reads a single authoritative routing mapping under one lock.
+func (s *MemoryTenantAdminStore) LookupTenantDomain(ctx context.Context, host string) (TenantRoute, error) {
+	if err := ctx.Err(); err != nil {
+		return TenantRoute{}, err
+	}
+	key, valid := NormalizeTenantRouteKey(strings.TrimSpace(host))
+	if !valid {
+		return TenantRoute{}, ErrTenantRouteUnverified
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var route TenantRoute
+	found := false
+	for _, d := range s.domains {
+		if d == nil {
+			return TenantRoute{}, ErrTenantRouteUnverified
+		}
+		domainKey, valid := NormalizeTenantRouteKey(d.Host)
+		if !valid || domainKey != key {
+			continue
+		}
+		t, ok := s.tenants[d.TenantID]
+		if !ok || t == nil || found || t.ID <= 0 || t.Slug == "" {
+			return TenantRoute{}, ErrTenantRouteUnverified
+		}
+		route = TenantRoute{TenantID: t.ID, TenantSlug: t.Slug, SubsiteLabel: d.SubsiteLabel, Kind: d.Kind}
+		found = true
+	}
+	if !found {
+		return TenantRoute{}, ErrDomainNotFound
+	}
+	return route, nil
+}
+
+// LookupTenantSlug reads a preview tenant without enumerating domain mappings.
+func (s *MemoryTenantAdminStore) LookupTenantSlug(ctx context.Context, slug string) (TenantRoute, error) {
+	if err := ctx.Err(); err != nil {
+		return TenantRoute{}, err
+	}
+	key, valid := NormalizeTenantRouteKey(strings.TrimSpace(slug))
+	if !valid {
+		return TenantRoute{}, ErrTenantRouteUnverified
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var route TenantRoute
+	found := false
+	for _, t := range s.tenants {
+		if t == nil {
+			return TenantRoute{}, ErrTenantRouteUnverified
+		}
+		tenantKey, valid := NormalizeTenantRouteKey(t.Slug)
+		if !valid || tenantKey != key {
+			continue
+		}
+		if found || t.ID <= 0 || t.Slug == "" {
+			return TenantRoute{}, ErrTenantRouteUnverified
+		}
+		route = TenantRoute{TenantID: t.ID, TenantSlug: t.Slug, Kind: "preview"}
+		found = true
+	}
+	if !found {
+		return TenantRoute{}, ErrTenantNotFound
+	}
+	return route, nil
 }
